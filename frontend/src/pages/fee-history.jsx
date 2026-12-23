@@ -4,9 +4,60 @@ import Head from "next/head";
 import { useTranslation } from "react-i18next";
 import { SkeletonTable } from "../components/Skeleton";
 import { getFeeHistory } from "../services/api";
+import FilterChips from "../components/FilterChips";
 
 const PAGE_SIZES = [10, 25, 50];
 const DEFAULT_LIMIT = 25;
+const SAVED_VIEWS_KEY = "savedPaymentFilters";
+
+// ── Pure helpers (also used/tested by issue-981 test) ────────────────────────
+
+export function serializeFiltersToParams({ fromDate, toDate, statusFilter, assetFilter }) {
+  const q = {};
+  if (fromDate) q.from = fromDate;
+  if (toDate) q.to = toDate;
+  if (statusFilter && statusFilter !== "all") q.status = statusFilter;
+  if (assetFilter && assetFilter !== "all") q.asset = assetFilter;
+  return q;
+}
+
+export function deserializeFiltersFromParams(params = {}) {
+  return {
+    fromDate: params.from || "",
+    toDate: params.to || "",
+    statusFilter: params.status || "all",
+    assetFilter: params.asset || "all",
+  };
+}
+
+export function buildPaymentFilterChips({ fromDate, toDate, statusFilter, assetFilter }) {
+  const chips = [];
+  if (statusFilter && statusFilter !== "all")
+    chips.push({ key: "status", label: "Status", value: statusFilter });
+  if (assetFilter && assetFilter !== "all")
+    chips.push({ key: "asset", label: "Asset", value: assetFilter });
+  if (fromDate)
+    chips.push({ key: "from", label: "From", value: fromDate });
+  if (toDate)
+    chips.push({ key: "to", label: "To", value: toDate });
+  return chips;
+}
+
+// ── Saved-view helpers ────────────────────────────────────────────────────────
+
+function loadSavedViews() {
+  try {
+    return JSON.parse(localStorage.getItem(SAVED_VIEWS_KEY) || "[]");
+  } catch {
+    return [];
+  }
+}
+
+function persistSavedViews(views) {
+  localStorage.setItem(SAVED_VIEWS_KEY, JSON.stringify(views));
+}
+
+// ── Misc formatters ───────────────────────────────────────────────────────────
 
 function formatDate(dateStr) {
   if (!dateStr) return "—";
@@ -43,10 +94,103 @@ function downloadCSV(rows, studentId) {
   URL.revokeObjectURL(url);
 }
 
+// ── Saved-views panel ─────────────────────────────────────────────────────────
+
+function SavedViewsPanel({ savedViews, onApply, onDelete, onSave, currentFilters }) {
+  const [name, setName] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  function handleSave(e) {
+    e.preventDefault();
+    if (!name.trim()) return;
+    setSaving(true);
+    onSave(name.trim());
+    setName("");
+    setSaving(false);
+  }
+
+  return (
+    <div
+      style={{
+        background: "var(--bg-subtle)",
+        border: "1px solid var(--border)",
+        borderRadius: "8px",
+        padding: "1rem",
+        marginBottom: "1rem",
+      }}
+      aria-label="Saved filter views"
+    >
+      <div style={{ fontWeight: 700, fontSize: "0.8rem", color: "var(--text-muted)", marginBottom: "0.75rem", textTransform: "uppercase", letterSpacing: "0.06em" }}>
+        Saved Views
+      </div>
+
+      {savedViews.length === 0 ? (
+        <p style={{ fontSize: "0.8rem", color: "var(--text-subtle)", marginBottom: "0.75rem" }}>
+          No saved views yet. Apply filters and save them for quick access.
+        </p>
+      ) : (
+        <ul style={{ listStyle: "none", padding: 0, margin: "0 0 0.75rem 0", display: "flex", flexWrap: "wrap", gap: "0.5rem" }} role="list" aria-label="Saved filter views list">
+          {savedViews.map((view) => (
+            <li key={view.id} style={{ display: "flex", alignItems: "center", gap: "0.25rem" }}>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                style={{ fontSize: "0.78rem" }}
+                onClick={() => onApply(view.filters)}
+                aria-label={`Apply saved view: ${view.name}`}
+              >
+                {view.name}
+              </button>
+              <button
+                type="button"
+                onClick={() => onDelete(view.id)}
+                style={{
+                  background: "none", border: "none", cursor: "pointer",
+                  color: "var(--text-subtle)", fontSize: "0.75rem", padding: "2px 4px", lineHeight: 1,
+                }}
+                aria-label={`Delete saved view: ${view.name}`}
+                title={`Delete "${view.name}"`}
+              >
+                ×
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      <form onSubmit={handleSave} style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
+        <input
+          type="text"
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder="Name this view…"
+          maxLength={40}
+          aria-label="Saved view name"
+          style={{
+            flex: 1, padding: "0.35rem 0.6rem", borderRadius: "6px",
+            border: "1px solid var(--border)", background: "var(--bg)",
+            color: "var(--text)", fontSize: "0.8rem",
+          }}
+        />
+        <button
+          type="submit"
+          disabled={!name.trim() || saving}
+          className="btn btn-sm btn-primary"
+          style={{ whiteSpace: "nowrap" }}
+        >
+          Save view
+        </button>
+      </form>
+    </div>
+  );
+}
+
+// ── Main page ─────────────────────────────────────────────────────────────────
+
 export default function FeeHistoryPage() {
   const { t } = useTranslation();
   const router = useRouter();
-  const { studentId, from, to, status: statusParam, page: pageParam, limit: limitParam } = router.query;
+  const { studentId, from, to, status: statusParam, asset: assetParam, page: pageParam, limit: limitParam } = router.query;
 
   const [history, setHistory] = useState([]);
   const [pagination, setPagination] = useState(null);
@@ -56,62 +200,96 @@ export default function FeeHistoryPage() {
   const [fromDate, setFromDate] = useState(from || "");
   const [toDate, setToDate] = useState(to || "");
   const [statusFilter, setStatusFilter] = useState(statusParam || "all");
+  const [assetFilter, setAssetFilter] = useState(assetParam || "all");
   const [page, setPage] = useState(Number(pageParam) || 1);
   const [limit, setLimit] = useState(Number(limitParam) || DEFAULT_LIMIT);
   const [sortOrder, setSortOrder] = useState("desc");
+  const [showSavedViews, setShowSavedViews] = useState(false);
+  const [savedViews, setSavedViews] = useState([]);
+
+  // Load saved views from localStorage on mount
+  useEffect(() => {
+    setSavedViews(loadSavedViews());
+  }, []);
 
   // Sync state from URL on mount/query change
   useEffect(() => {
     if (!router.isReady) return;
-    setFromDate(from || "");
-    setToDate(to || "");
-    setStatusFilter(statusParam || "all");
+    const deserialized = deserializeFiltersFromParams({
+      from,
+      to,
+      status: statusParam,
+      asset: assetParam,
+    });
+    setFromDate(deserialized.fromDate);
+    setToDate(deserialized.toDate);
+    setStatusFilter(deserialized.statusFilter);
+    setAssetFilter(deserialized.assetFilter);
     setPage(Number(pageParam) || 1);
     setLimit(Number(limitParam) || DEFAULT_LIMIT);
-  }, [router.isReady, from, to, statusParam, pageParam, limitParam]);
+  }, [router.isReady, from, to, statusParam, assetParam, pageParam, limitParam]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const fetchHistory = useCallback(async () => {
     if (!studentId) return;
     setLoading(true);
     setError(null);
     try {
-      const params = { page, limit };
-      if (fromDate) params.from = fromDate;
-      if (toDate) params.to = toDate;
-      if (statusFilter && statusFilter !== "all") params.status = statusFilter;
+      const params = { page, limit, ...serializeFiltersToParams({ fromDate, toDate, statusFilter, assetFilter }) };
       const { data } = await getFeeHistory(studentId, params);
       let rows = data.history || [];
-      // Client-side sort by date
       rows = [...rows].sort((a, b) => {
         const da = new Date(a.archivedAt), db = new Date(b.archivedAt);
         return sortOrder === "desc" ? db - da : da - db;
       });
       setHistory(rows);
       setPagination(data.pagination);
-    } catch (err) {
+    } catch {
       setError("Failed to load fee history. Please try again.");
     } finally {
       setLoading(false);
     }
-  }, [studentId, page, limit, fromDate, toDate, statusFilter, sortOrder]);
+  }, [studentId, page, limit, fromDate, toDate, statusFilter, assetFilter, sortOrder]);
 
   useEffect(() => { fetchHistory(); }, [fetchHistory]);
 
-  function applyFilters(newFilters) {
-    const q = { studentId, page: 1, limit };
-    if (newFilters.fromDate) q.from = newFilters.fromDate;
-    if (newFilters.toDate) q.to = newFilters.toDate;
-    if (newFilters.statusFilter && newFilters.statusFilter !== "all") q.status = newFilters.statusFilter;
+  // Push new filter state into URL (makes the link shareable)
+  function pushFiltersToUrl(newFilters, newPage = 1) {
+    const q = { studentId, page: newPage, limit };
+    const serialized = serializeFiltersToParams(newFilters);
+    Object.assign(q, serialized);
     router.push({ pathname: router.pathname, query: q }, undefined, { shallow: true });
   }
 
   function handleFilterChange(key, value) {
-    const updates = { fromDate, toDate, statusFilter, [key]: value };
+    const updates = { fromDate, toDate, statusFilter, assetFilter, [key]: value };
     if (key === "fromDate") setFromDate(value);
     if (key === "toDate") setToDate(value);
     if (key === "statusFilter") setStatusFilter(value);
+    if (key === "assetFilter") setAssetFilter(value);
     setPage(1);
-    applyFilters(updates);
+    pushFiltersToUrl(updates, 1);
+  }
+
+  // Chip removal: reset a single filter and reflect in URL
+  function handleChipRemove(key) {
+    const resets = {
+      status: () => handleFilterChange("statusFilter", "all"),
+      asset:  () => handleFilterChange("assetFilter", "all"),
+      from:   () => handleFilterChange("fromDate", ""),
+      to:     () => handleFilterChange("toDate", ""),
+    };
+    if (resets[key]) resets[key]();
+  }
+
+  // Clear all active filters
+  function handleClearAll() {
+    const defaults = { fromDate: "", toDate: "", statusFilter: "all", assetFilter: "all" };
+    setFromDate("");
+    setToDate("");
+    setStatusFilter("all");
+    setAssetFilter("all");
+    setPage(1);
+    pushFiltersToUrl(defaults, 1);
   }
 
   function handlePageChange(newPage) {
@@ -124,6 +302,34 @@ export default function FeeHistoryPage() {
     setPage(1);
     router.push({ pathname: router.pathname, query: { ...router.query, limit: newLimit, page: 1 } }, undefined, { shallow: true });
   }
+
+  // Saved views
+  function handleSaveView(name) {
+    const filters = { fromDate, toDate, statusFilter, assetFilter };
+    const id = `sv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const updated = [...savedViews, { id, name, filters }];
+    setSavedViews(updated);
+    persistSavedViews(updated);
+  }
+
+  function handleDeleteView(id) {
+    const updated = savedViews.filter((v) => v.id !== id);
+    setSavedViews(updated);
+    persistSavedViews(updated);
+  }
+
+  function handleApplyView(filters) {
+    setFromDate(filters.fromDate);
+    setToDate(filters.toDate);
+    setStatusFilter(filters.statusFilter);
+    setAssetFilter(filters.assetFilter);
+    setPage(1);
+    pushFiltersToUrl(filters, 1);
+    setShowSavedViews(false);
+  }
+
+  // Build active chips for display
+  const activeChips = buildPaymentFilterChips({ fromDate, toDate, statusFilter, assetFilter });
 
   if (!studentId && router.isReady) {
     return (
@@ -147,7 +353,7 @@ export default function FeeHistoryPage() {
           flex-wrap: wrap;
           gap: 0.75rem;
           align-items: flex-end;
-          margin-bottom: 1.25rem;
+          margin-bottom: 0.75rem;
         }
         .fee-history-toolbar label {
           display: flex;
@@ -218,12 +424,36 @@ export default function FeeHistoryPage() {
         .status-badge-paid {
           display: inline-flex; align-items: center; padding: 0.2rem 0.5rem;
           border-radius: 20px; font-size: 0.75rem; font-weight: 600;
-          background: rgba(52,211,153,0.15); color: #34d399;
+          background: var(--success-bg); color: var(--success-text);
         }
         .status-badge-unpaid {
           display: inline-flex; align-items: center; padding: 0.2rem 0.5rem;
           border-radius: 20px; font-size: 0.75rem; font-weight: 600;
-          background: rgba(239,68,68,0.15); color: #ef4444;
+          background: var(--danger-bg); color: var(--danger-text);
+        }
+        .saved-views-btn {
+          display: inline-flex;
+          align-items: center;
+          gap: 0.3rem;
+          padding: 0.3rem 0.75rem;
+          border-radius: 6px;
+          border: 1px solid var(--border);
+          background: var(--bg);
+          color: var(--text-muted);
+          font-size: 0.8rem;
+          font-weight: 500;
+          cursor: pointer;
+          transition: all 0.12s;
+        }
+        .saved-views-btn:hover,
+        .saved-views-btn[aria-expanded="true"] {
+          border-color: var(--accent-ring);
+          color: var(--accent);
+          background: var(--accent-subtle);
+        }
+        .toolbar-divider {
+          flex-basis: 100%;
+          height: 0;
         }
       `}</style>
 
@@ -268,9 +498,24 @@ export default function FeeHistoryPage() {
                 onChange={(e) => handleFilterChange("statusFilter", e.target.value)}
                 aria-label="Filter by payment status"
               >
-                <option value="all">All</option>
+                <option value="all">All statuses</option>
                 <option value="paid">Paid</option>
                 <option value="unpaid">Unpaid</option>
+                <option value="confirmed">Confirmed</option>
+                <option value="pending">Pending</option>
+                <option value="failed">Failed</option>
+              </select>
+            </label>
+            <label>
+              Asset
+              <select
+                value={assetFilter}
+                onChange={(e) => handleFilterChange("assetFilter", e.target.value)}
+                aria-label="Filter by asset"
+              >
+                <option value="all">All assets</option>
+                <option value="XLM">XLM</option>
+                <option value="USDC">USDC</option>
               </select>
             </label>
             <label>
@@ -283,7 +528,48 @@ export default function FeeHistoryPage() {
                 {PAGE_SIZES.map((s) => <option key={s} value={s}>{s}</option>)}
               </select>
             </label>
+
+            {/* Saved views toggle */}
+            <div style={{ display: "flex", alignItems: "flex-end" }}>
+              <button
+                type="button"
+                className="saved-views-btn"
+                aria-expanded={showSavedViews}
+                aria-controls="saved-views-panel"
+                onClick={() => setShowSavedViews((v) => !v)}
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" />
+                </svg>
+                Saved views
+                {savedViews.length > 0 && (
+                  <span style={{ background: "var(--accent)", color: "#fff", borderRadius: "99px", fontSize: "0.68rem", fontWeight: 700, padding: "0 5px", lineHeight: "16px" }}>
+                    {savedViews.length}
+                  </span>
+                )}
+              </button>
+            </div>
           </div>
+
+          {/* Active filter chips */}
+          <FilterChips
+            filters={activeChips}
+            onRemove={handleChipRemove}
+            onClearAll={handleClearAll}
+          />
+
+          {/* Saved views panel */}
+          {showSavedViews && (
+            <div id="saved-views-panel">
+              <SavedViewsPanel
+                savedViews={savedViews}
+                onApply={handleApplyView}
+                onDelete={handleDeleteView}
+                onSave={handleSaveView}
+                currentFilters={{ fromDate, toDate, statusFilter, assetFilter }}
+              />
+            </div>
+          )}
 
           <div className="fee-history-actions">
             <button
@@ -316,10 +602,20 @@ export default function FeeHistoryPage() {
             <div className="empty-history" role="status">
               <h3>No fee history found</h3>
               <p>
-                {fromDate || toDate || statusFilter !== "all"
+                {activeChips.length > 0
                   ? "No records match the current filters. Try adjusting or clearing filters."
                   : "This student has no archived fee history yet."}
               </p>
+              {activeChips.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={handleClearAll}
+                  style={{ marginTop: "0.75rem" }}
+                >
+                  Clear all filters
+                </button>
+              )}
             </div>
           ) : (
             <div style={{ overflowX: "auto" }}>
@@ -338,6 +634,7 @@ export default function FeeHistoryPage() {
                     </th>
                     <th>Category</th>
                     <th>Amount</th>
+                    <th>Asset</th>
                     <th>Paid</th>
                     <th>Total Paid</th>
                     <th>Remaining</th>
@@ -352,6 +649,7 @@ export default function FeeHistoryPage() {
                       </td>
                       <td>{row.category || "—"}</td>
                       <td style={{ fontVariantNumeric: "tabular-nums" }}>{formatAmount(row.amount)}</td>
+                      <td style={{ fontFamily: "monospace", fontSize: "0.8rem" }}>{row.asset || "—"}</td>
                       <td>{row.paid ? "✓" : "✗"}</td>
                       <td style={{ fontVariantNumeric: "tabular-nums" }}>
                         {row.totalPaid != null ? formatAmount(row.totalPaid) : "—"}
